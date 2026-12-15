@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AE Remote</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px; background: #232323; color: #d8d8d8; font: 12px -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 13px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #777; flex: none; }
+  .dot.on { background: #3ddc84; } .dot.err { background: #ff5a5a; }
+  .card { background: #2d2d2d; border: 1px solid #3a3a3a; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+  .label { color: #8f8f8f; font-size: 11px; margin: 8px 0 3px; } .label:first-child { margin-top: 0; }
+  .big { font: 600 14px ui-monospace, Menlo, monospace; color: #fff; user-select: text; word-break: break-all; white-space: pre-line; }
+  .row { display: flex; gap: 6px; margin-top: 8px; }
+  input { width: 100%; background: #1b1b1b; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 5px 6px; font-size: 11px; }
+  button { background: #3a3a3a; color: #eee; border: 1px solid #4a4a4a; border-radius: 4px; padding: 5px 9px; font-size: 11px; cursor: pointer; white-space: nowrap; }
+  button:hover { background: #474747; }
+  .ok { color: #3ddc84; } .bad { color: #ff6b6b; }
+  #log { font: 10.5px ui-monospace, Menlo, monospace; color: #a9a9a9; max-height: 160px; overflow-y: auto; white-space: pre-wrap; user-select: text; }
+</style>
+</head>
+<body>
+  <h1><span id="dot" class="dot"></span><span id="state">Starting…</span></h1>
+
+  <div class="card">
+    <div class="label">Phone app → Settings</div>
+    <div class="label">Address</div><div class="big" id="addr">—</div>
+    <div class="label">Port</div><div class="big" id="port">—</div>
+    <div class="label">Token</div><div class="big" id="token">—</div>
+    <div class="row"><button id="regen">New token</button><button id="restart">Restart server</button></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Doc GFX capture tool</div>
+    <div id="tool">—</div>
+    <div class="label">Template comp</div>
+    <input id="tpl">
+    <div class="label">Export folder</div>
+    <div class="row" style="margin-top:0"><input id="exp"><button id="pick">Choose…</button></div>
+    <div class="label">Output module template</div>
+    <input id="om">
+    <div class="label">Port</div>
+    <input id="portIn" type="number">
+    <div class="row"><button id="saveCfg">Save settings</button></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Activity</div>
+    <div id="log"></div>
+  </div>
+
+  <script src="js/main.js"></script>
+</body>
+</html>

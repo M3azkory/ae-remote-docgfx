@@ -1,0 +1,50 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the app
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Package files
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk "out/AE-Remote-${{ github.run_number }}.apk"
+          cd ae-plugin && zip -r "../out/AE-Remote-Plugin-${{ github.run_number }}.zip" . -x ".*" && cd ..
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AE-Remote-${{ github.run_number }}
+          path: out/*
+
+      - name: Publish a release (download the APK from your phone)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: AE Remote build ${{ github.run_number }}
+          body: |
+            Phone: download **AE-Remote-${{ github.run_number }}.apk** and open it to install (allow "install unknown apps" the first time).
+            Mac: download **AE-Remote-Plugin-${{ github.run_number }}.zip**, unzip, double-click "Install AE Remote.command".
+          files: out/*
+          make_latest: true
