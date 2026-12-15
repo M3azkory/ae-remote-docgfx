@@ -4,6 +4,7 @@
 "use strict";
 
 const http = require("http");
+const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -21,7 +22,9 @@ const DEFAULTS = {
   template: "Doc GFX",
   omTemplate: "H.264 - Match Render Settings - 15 Mbps",
   jobsDir: path.join(HOME, "Documents", "AE Remote", "Jobs"),
-  exportDir: path.join(HOME, "Documents", "AE Remote", "Exports")
+  exportDir: path.join(HOME, "Documents", "AE Remote", "Exports"),
+  driveUrl: "",   // Google Drive relay (Apps Script web app URL)
+  driveKey: ""
 };
 
 function loadConfig(file = CONFIG_FILE) {
@@ -72,6 +75,33 @@ function readJsonBody(req, limit = 1024 * 1024) {
     req.on("error", reject);
   });
 }
+
+// POST/GET JSON to the Apps Script relay. Apps Script answers with a redirect; follow it with GET.
+function relayCall(url, body, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = body ? Buffer.from(JSON.stringify(body)) : null;
+    const req = https.request(u, { method: data ? "POST" : "GET", timeout: 90000,
+      headers: data ? { "Content-Type": "text/plain;charset=utf-8", "Content-Length": data.length } : {} }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects > 0) {
+        res.resume();
+        return resolve(relayCall(new URL(res.headers.location, u).toString(), null, redirects - 1));
+      }
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const t = Buffer.concat(chunks).toString("utf8");
+        try { resolve(JSON.parse(t)); }
+        catch (e) { reject(new Error(res.statusCode === 200 ? "Drive relay sent a non-JSON reply (check the web app URL and that it's deployed for 'Anyone')" : "Drive relay HTTP " + res.statusCode)); }
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("Drive relay timed out")));
+    req.on("error", reject);
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
 function saveUpload(req, file, limit = 100 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const out = fs.createWriteStream(file); let size = 0, failed = false;
@@ -133,6 +163,19 @@ function createBridge({ evalScript, log = () => {}, config }) {
       build: j.build || null, render: j.render || null, exportDir: j.exportDir || null };
     if (full) o.sections = (j.sections || []).map(({ screenshot, logo, ...s }) => Object.assign(s, { hasShot: !!screenshot, hasLogo: !!logo }));
     return o;
+  }
+
+
+  function newJob(id, title, source) {
+    const jobName = `${stamp()}_${title}`;
+    const dir = path.join(cfg.jobsDir, jobName);
+    fs.mkdirSync(dir, { recursive: true });
+    return { id, name: jobName, title, dir, pdfPath: path.join(dir, title + ".pdf"), captureDir: path.join(dir, title + "_WebScrolls"),
+      createdAt: Date.now(), status: "new", sections: [], source };
+  }
+  function isPdf(file) {
+    try { const b = Buffer.alloc(5), fd = fs.openSync(file, "r"); fs.readSync(fd, b, 0, 5, 0); fs.closeSync(fd); return b.toString() === "%PDF-"; }
+    catch (e) { return false; }
   }
 
   // ---- capture ------------------------------------------------------------
@@ -248,14 +291,9 @@ function createBridge({ evalScript, log = () => {}, config }) {
         let name = decodeURIComponent(String(req.headers["x-filename"] || "script.pdf"));
         name = path.basename(name).replace(/\.pdf$/i, "").replace(/[\/\\:*?"<>|]+/g, "_").slice(0, 80) || "script";
         const id = stamp() + "-" + crypto.randomBytes(2).toString("hex");
-        const jobName = `${id.slice(0, 15)}_${name}`;
-        const dir = path.join(cfg.jobsDir, jobName);
-        fs.mkdirSync(dir, { recursive: true });
-        const pdfPath = path.join(dir, name + ".pdf");
-        const size = await saveUpload(req, pdfPath);
-        const head = Buffer.alloc(5); const fd = fs.openSync(pdfPath, "r"); fs.readSync(fd, head, 0, 5, 0); fs.closeSync(fd);
-        if (head.toString() !== "%PDF-") return sendJson(res, 400, { ok: false, error: "That file isn't a PDF" });
-        const j = { id, name: jobName, title: name, dir, pdfPath, captureDir: path.join(dir, name + "_WebScrolls"), createdAt: Date.now(), status: "new", sections: [] };
+        const j = newJob(id, name, "wifi");
+        const size = await saveUpload(req, j.pdfPath);
+        if (!isPdf(j.pdfPath)) return sendJson(res, 400, { ok: false, error: "That file isn't a PDF" });
         jobs.set(id, j);
         log(`Job ${id}: received ${name}.pdf (${Math.round(size / 1024)} KB)`);
         startCapture(j);
@@ -297,6 +335,81 @@ function createBridge({ evalScript, log = () => {}, config }) {
     }
   }
 
+
+  // ---- Google Drive relay -------------------------------------------------
+  const drive = { lastOk: 0, lastError: "", pushed: new Map(), thumbsDone: new Set(), queue: [], macInfo: {}, macInfoAt: 0, running: false };
+  const driveOn = () => !!(cfg.driveUrl && cfg.driveKey);
+  const rcall = (action, extra = {}) => relayCall(cfg.driveUrl, Object.assign({ key: cfg.driveKey, action }, extra)).then((r) => {
+    if (!r.ok) throw new Error(r.error || "Drive relay error"); return r;
+  });
+
+  async function driveTick() {
+    if (!driveOn() || drive.running) return;
+    drive.running = true;
+    try {
+      if (!busy && Date.now() - drive.macInfoAt > 30000) {   // don't ask AE while it's rendering
+        const s = await ae(`DocGFX_check("${enc(cfg.template)}")`);
+        drive.macInfo = { project: s.project || "", templateFound: !!s.templateFound, template: cfg.template, captureTool: !!captureTool(), busy: !!busy };
+        drive.macInfoAt = Date.now();
+      }
+      drive.macInfo.busy = !!busy;
+      const r = await rcall("sync", { mac: drive.macInfo });
+      drive.lastOk = Date.now(); drive.lastError = "";
+
+      for (const nj of r.newJobs || []) {
+        if (jobs.has(nj.id)) continue;
+        const title = String(nj.name || "script").replace(/[\/\\:*?"<>|]+/g, "_").slice(0, 80) || "script";
+        const j = newJob(nj.id, title, "drive");
+        jobs.set(j.id, j);
+        try {
+          const d = await rcall("download", { id: nj.id });
+          fs.writeFileSync(j.pdfPath, Buffer.from(d.data, "base64"));
+          if (!isPdf(j.pdfPath)) throw new Error("That file isn't a PDF");
+          log(`Drive job ${j.id}: ${title}.pdf`);
+          startCapture(j);
+        } catch (e) { j.status = "failed"; j.message = "Couldn't get the PDF from Drive: " + e.message; saveJob(j); }
+      }
+      for (const c of r.commands || []) drive.queue.push(c);
+
+      if (!busy && drive.queue.length) {
+        const c = drive.queue.shift(), j = jobs.get(c.id);
+        if (j && j.sections && j.sections.length) {
+          log(`Drive job ${j.id}: build requested from the phone`);
+          buildAndRender(j, Array.isArray(c.ids) ? c.ids.map(String) : [], (c.template || cfg.template).trim(), c.render !== false);
+        }
+      }
+      await drivePush();
+    } catch (e) {
+      drive.lastError = e.message;
+    } finally {
+      drive.running = false;
+    }
+  }
+
+  // Send changed job statuses (and thumbnails once) to Drive.
+  async function drivePush() {
+    for (const j of jobs.values()) {
+      if (j.source !== "drive") continue;
+      const pj = publicJob(j, true), txt = JSON.stringify(pj);
+      if (drive.pushed.get(j.id) !== txt) { await rcall("status", { id: j.id, job: pj }); drive.pushed.set(j.id, txt); }
+      if (j.status === "review" && !drive.thumbsDone.has(j.id)) {
+        for (const sec of j.sections || []) {
+          if (sec.status !== "ok" || !sec.screenshot) continue;
+          const t = await thumb(j, sec, "shot", 360);
+          await rcall("thumbput", { id: j.id, sec: sec.id, data: fs.readFileSync(t.file).toString("base64") });
+        }
+        drive.thumbsDone.add(j.id);
+      }
+    }
+  }
+
+  let driveTimer = null;
+  function startDrive() {
+    if (driveTimer) clearInterval(driveTimer);
+    driveTimer = setInterval(driveTick, 6000);
+    driveTick();
+  }
+
   let server = null;
   return {
     config: cfg,
@@ -304,10 +417,12 @@ function createBridge({ evalScript, log = () => {}, config }) {
       return new Promise((resolve, reject) => {
         server = http.createServer((req, res) => { handle(req, res); });
         server.on("error", reject);
-        server.listen(cfg.port, "0.0.0.0", () => { log(`Listening on port ${cfg.port}`); resolve(); });
+        server.listen(cfg.port, "0.0.0.0", () => { log(`Listening on port ${cfg.port}`); startDrive(); resolve(); });
       });
     },
-    stop() { return new Promise((r) => (server ? server.close(() => r()) : r())); },
+    stop() { if (driveTimer) clearInterval(driveTimer); driveTimer = null; return new Promise((r) => (server ? server.close(() => r()) : r())); },
+    driveState() { return { on: driveOn(), lastOk: drive.lastOk, lastError: drive.lastError }; },
+    driveTest() { return rcall("ping"); },
     regenerateToken() { cfg.token = crypto.randomBytes(6).toString("hex"); saveConfig(cfg); return cfg.token; },
     save() { saveConfig(cfg); },
     captureTool,
@@ -315,4 +430,4 @@ function createBridge({ evalScript, log = () => {}, config }) {
   };
 }
 
-module.exports = { createBridge, loadConfig, saveConfig };
+module.exports = { createBridge, loadConfig, saveConfig, relayCall };

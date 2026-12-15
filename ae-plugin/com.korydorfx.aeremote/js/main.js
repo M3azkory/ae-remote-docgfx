@@ -30,6 +30,8 @@
     $("exp").value = c.exportDir;
     $("om").value = c.omTemplate;
     $("portIn").value = c.port;
+    $("driveUrl").value = c.driveUrl || "";
+    $("driveKey").value = c.driveKey || "";
     var tool = bridge.captureTool();
     $("tool").innerHTML = tool ? '<span class="ok">✓ Found</span>' : '<span class="bad">Not installed — run Install.command in your DocGFX_WebScroll folder</span>';
   }
@@ -63,6 +65,26 @@
     bridge.save(); log("Settings saved");
     if (portChanged) restart(); else render();
   };
+
+  $("saveDrive").onclick = function () {
+    var c = bridge.config;
+    c.driveUrl = $("driveUrl").value.trim();
+    c.driveKey = $("driveKey").value.trim();
+    bridge.save();
+    if (!c.driveUrl) { log("Google Drive turned off"); return; }
+    $("driveState").textContent = "Testing…";
+    bridge.driveTest().then(function (r) { log("Google Drive connected ✓ (relay v" + r.version + ")"); })
+      .catch(function (e) { log("Google Drive: " + e.message); $("driveState").innerHTML = '<span class="bad">' + e.message + "</span>"; });
+  };
+  function showDrive() {
+    if (!bridge) return;
+    var d = bridge.driveState(), el = $("driveState");
+    if (!d.on) { el.textContent = "Off — paste the web app URL and key"; return; }
+    if (d.lastError) el.innerHTML = '<span class="bad">⚠ ' + d.lastError + "</span>";
+    else if (d.lastOk) el.innerHTML = '<span class="ok">✓ Connected</span> · last check ' + new Date(d.lastOk).toLocaleTimeString();
+    else el.textContent = "Connecting…";
+  }
+  setInterval(showDrive, 3000);
 
   setInterval(function () { if (bridge) $("addr").textContent = bridge.addresses().join("\n") || "No network"; }, 15000);
   start();

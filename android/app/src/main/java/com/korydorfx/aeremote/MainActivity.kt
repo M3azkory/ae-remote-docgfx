@@ -79,7 +79,9 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(i: Intent?) {
         if (i == null) return
-        i.getStringExtra(JobWatchService.EXTRA_JOB_ID)?.let { openJob.value = it }
+        i.getStringExtra(JobWatchService.EXTRA_JOB_ID)?.let {
+            openJob.value = (i.getStringExtra(JobWatchService.EXTRA_MODE) ?: MODE_WIFI) + "|" + it
+        }
         val uri: Uri? = when (i.action) {
             Intent.ACTION_SEND -> streamUri(i)
             Intent.ACTION_VIEW -> i.data
@@ -116,8 +118,10 @@ fun App(sharedPdf: MutableState<Uri?>, openJob: MutableState<String?>) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
     var settings by remember { mutableStateOf(prefs.settings()) }
-    val api = remember(settings) { Api(settings) }
-    var screen by remember { mutableStateOf<Screen>(if (settings.host.isBlank()) Screen.Settings else Screen.Home) }
+    var drive by remember { mutableStateOf(prefs.drive()) }
+    var mode by remember { mutableStateOf(prefs.mode) }
+    val backend: Backend = remember(settings, drive, mode) { prefs.backend(mode) }
+    var screen by remember { mutableStateOf<Screen>(if (settings.host.isBlank() && !drive.isSet) Screen.Settings else Screen.Home) }
     var uploading by remember { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -127,7 +131,13 @@ fun App(sharedPdf: MutableState<Uri?>, openJob: MutableState<String?>) {
     LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
 
     // Notification tapped → open that job
-    LaunchedEffect(openJob.value) { openJob.value?.let { screen = Screen.Job(it); openJob.value = null } }
+    LaunchedEffect(openJob.value) {
+        openJob.value?.let { v ->
+            val m = v.substringBefore("|"); val id = v.substringAfter("|")
+            if (m != mode) { mode = m; prefs.mode = m }
+            screen = Screen.Job(id); openJob.value = null
+        }
+    }
 
     fun upload(uri: Uri) {
         if (uploading) return
@@ -138,11 +148,11 @@ fun App(sharedPdf: MutableState<Uri?>, openJob: MutableState<String?>) {
                 val bytes = withContext(Dispatchers.IO) {
                     ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw ApiException("Couldn't read that file")
                 }
-                val job = api.uploadPdf(name, bytes)
+                val job = backend.upload(name, bytes)
                 val id = job.getString("id")
-                JobWatchService.watch(ctx, id, job.optString("status"))
+                JobWatchService.watch(ctx, id, job.optString("status"), backend.mode)
                 screen = Screen.Job(id)
-                notify("Uploaded — grabbing the web scrolls")
+                notify(if (backend.mode == MODE_DRIVE) "Uploaded to Google Drive — the Mac will pick it up" else "Uploaded — grabbing the web scrolls")
             } catch (e: Exception) { notify(e.message ?: "Upload failed") }
             uploading = false
         }
@@ -173,9 +183,15 @@ fun App(sharedPdf: MutableState<Uri?>, openJob: MutableState<String?>) {
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
             when (val s = screen) {
-                is Screen.Home -> HomeScreen(api, uploading, onPick = { picker.launch(arrayOf("application/pdf")) }, onOpen = { screen = Screen.Job(it) })
-                is Screen.Job -> JobScreen(api, prefs, s.id, notify)
-                is Screen.Settings -> SettingsScreen(settings, notify) { newS -> prefs.saveSettings(newS); settings = newS }
+                is Screen.Home -> HomeScreen(backend, mode, drive.isSet, uploading,
+                    onMode = { m -> mode = m; prefs.mode = m },
+                    onPick = { picker.launch(arrayOf("application/pdf")) },
+                    onOpen = { screen = Screen.Job(it) },
+                    onSettings = { screen = Screen.Settings })
+                is Screen.Job -> JobScreen(backend, prefs, s.id, notify)
+                is Screen.Settings -> SettingsScreen(settings, drive, notify,
+                    onSave = { newS -> prefs.saveSettings(newS); settings = newS },
+                    onSaveDrive = { d -> prefs.saveDrive(d); drive = d; if (d.isSet && settings.host.isBlank()) { mode = MODE_DRIVE; prefs.mode = MODE_DRIVE } })
             }
         }
     }
@@ -185,7 +201,7 @@ fun App(sharedPdf: MutableState<Uri?>, openJob: MutableState<String?>) {
         AlertDialog(
             onDismissRequest = { sharedPdf.value = null },
             title = { Text("Send to After Effects?") },
-            text = { Text("Upload \"${displayName(ctx, uri)}\" and grab its web scrolls.") },
+            text = { Text("Upload \"${displayName(ctx, uri)}\" " + (if (mode == MODE_DRIVE) "through Google Drive" else "over Wi-Fi") + " and grab its web scrolls.") },
             confirmButton = { TextButton(onClick = { sharedPdf.value = null; upload(uri) }) { Text("Upload") } },
             dismissButton = { TextButton(onClick = { sharedPdf.value = null }) { Text("Cancel") } }
         )

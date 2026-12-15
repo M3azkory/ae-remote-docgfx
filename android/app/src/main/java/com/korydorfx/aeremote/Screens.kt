@@ -74,6 +74,8 @@ private fun Card(content: @Composable () -> Unit) {
 private fun Dot(color: Color) = Box(Modifier.size(9.dp).background(color, CircleShape))
 
 private fun statusLabel(s: String) = when (s) {
+    "waiting" -> "Waiting for the Mac"
+    "queued" -> "Queued"
     "new", "capturing" -> "Grabbing web scrolls"
     "review" -> "Ready to review"
     "building" -> "Building in AE"
@@ -105,44 +107,77 @@ private fun Poll(key: Any, everyMs: Long, block: suspend () -> Unit) {
 // ---------------------------------------------------------------- HOME
 
 @Composable
-fun HomeScreen(api: Api, uploading: Boolean, onPick: () -> Unit, onOpen: (String) -> Unit) {
-    var status by remember { mutableStateOf<JSONObject?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var jobs by remember { mutableStateOf(JSONArray()) }
+fun HomeScreen(
+    backend: Backend, mode: String, driveSet: Boolean, uploading: Boolean,
+    onMode: (String) -> Unit, onPick: () -> Unit, onOpen: (String) -> Unit, onSettings: () -> Unit
+) {
+    var status by remember(backend) { mutableStateOf<JSONObject?>(null) }
+    var error by remember(backend) { mutableStateOf<String?>(null) }
+    var jobs by remember(backend) { mutableStateOf(JSONArray()) }
+    val isDrive = mode == MODE_DRIVE
 
-    Poll(api, 3000) {
+    Poll(backend, if (isDrive) 5000 else 3000) {
         try {
-            status = api.get("/status"); error = null
-            jobs = api.get("/jobs").getJSONArray("jobs")
+            status = backend.status(); error = null
+            jobs = backend.jobs()
         } catch (e: Exception) { error = e.message; status = null }
     }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Card {
-                val st = status
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Dot(if (st != null) Ok else Bad)
-                    Spacer(Modifier.width(10.dp))
-                    Text(if (st != null) "Connected · " + st.optString("project") else "Not connected", fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (st == null) Text(error ?: "Connecting…", fontSize = 13.sp, color = Color.Gray)
-                else {
-                    val tplOk = st.optBoolean("templateFound")
-                    Text((if (tplOk) "✓ " else "⚠ ") + "Template comp \"" + st.optString("template") + "\"" + (if (tplOk) " found" else " not in the open project"),
-                        fontSize = 13.sp, color = if (tplOk) Color.LightGray else Warn)
-                    if (!st.optBoolean("captureTool")) Text("⚠ Doc GFX capture tool not installed on the Mac", fontSize = 13.sp, color = Warn)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(MODE_WIFI to "Wi-Fi", MODE_DRIVE to "Google Drive").forEach { (m, label) ->
+                    if (m == mode) Button(onClick = { onMode(m) }, modifier = Modifier.weight(1f)) { Text(label) }
+                    else OutlinedButton(onClick = { onMode(m) }, modifier = Modifier.weight(1f)) { Text(label) }
                 }
             }
         }
         item {
-            Button(onClick = onPick, enabled = !uploading, modifier = Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(14.dp)) {
-                if (uploading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                else Text("Upload script PDF", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Card {
+                val st = status
+                if (isDrive && !driveSet) {
+                    Text("Google Drive isn't set up yet", fontWeight = FontWeight.SemiBold)
+                    Text("Add the web app URL and key in Settings.", fontSize = 13.sp, color = Color.Gray)
+                    OutlinedButton(onClick = onSettings) { Text("Open Settings") }
+                    return@Card
+                }
+                val seen = st?.optInt("lastSeenSec", -1) ?: -1
+                val macOnline = st != null && (!isDrive || (seen in 0..90))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Dot(if (macOnline) Ok else if (st != null) Warn else Bad)
+                    Spacer(Modifier.width(10.dp))
+                    val title = when {
+                        st == null -> "Not connected"
+                        !isDrive -> "Connected · " + st.optString("project")
+                        !st.optBoolean("macKnown") -> "Google Drive ✓ · Mac hasn't connected yet"
+                        macOnline -> "Mac online · " + st.optString("project")
+                        else -> "Mac offline · last seen " + ago(seen)
+                    }
+                    Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (st == null) Text(error ?: "Connecting…", fontSize = 13.sp, color = Color.Gray)
+                else {
+                    if (isDrive && !macOnline) Text("Uploads wait in Google Drive until the Mac is back with After Effects and the AE Remote panel open.", fontSize = 13.sp, color = Color.Gray)
+                    if (!isDrive || st.optBoolean("macKnown")) {
+                        val tplOk = st.optBoolean("templateFound")
+                        Text((if (tplOk) "✓ " else "⚠ ") + "Template comp \"" + st.optString("template") + "\"" + (if (tplOk) " found" else " not in the open project"),
+                            fontSize = 13.sp, color = if (tplOk) Color.LightGray else Warn)
+                        if (!st.optBoolean("captureTool")) Text("⚠ Doc GFX capture tool not installed on the Mac", fontSize = 13.sp, color = Warn)
+                        if (st.optBoolean("busy")) Text("After Effects is busy with a job", fontSize = 13.sp, color = Warn)
+                    }
+                }
             }
-            Text("Tip: in WhatsApp, Gmail or Files, tap Share on the PDF → AE Remote.", fontSize = 12.sp, color = Color.Gray,
-                modifier = Modifier.padding(top = 6.dp, start = 4.dp))
+        }
+        item {
+            Button(onClick = onPick, enabled = !uploading && (!isDrive || driveSet), modifier = Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(14.dp)) {
+                if (uploading) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                else Text(if (isDrive) "Upload script PDF to Google Drive" else "Upload script PDF", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Text(
+                if (isDrive) "You can also drop PDFs into the “AE Remote › Inbox” folder in Google Drive (Drive app, or a producer). They show up here."
+                else "Tip: in WhatsApp, Gmail or Files, tap Share on the PDF → AE Remote.",
+                fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+            )
         }
         if (jobs.length() > 0) item { Text("RECENT SCRIPTS", fontSize = 11.sp, color = Color.Gray, letterSpacing = 1.sp, modifier = Modifier.padding(top = 8.dp)) }
         items((0 until jobs.length()).map { jobs.getJSONObject(it) }, key = { it.optString("id") }) { j ->
@@ -163,10 +198,18 @@ fun HomeScreen(api: Api, uploading: Boolean, onPick: () -> Unit, onOpen: (String
     }
 }
 
+private fun ago(sec: Int): String = when {
+    sec < 0 -> "never"
+    sec < 90 -> "${sec}s ago"
+    sec < 5400 -> "${sec / 60} min ago"
+    sec < 172800 -> "${sec / 3600} h ago"
+    else -> "${sec / 86400} days ago"
+}
+
 // ---------------------------------------------------------------- JOB
 
 @Composable
-fun JobScreen(api: Api, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
+fun JobScreen(backend: Backend, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var job by remember { mutableStateOf<JSONObject?>(null) }
@@ -178,7 +221,7 @@ fun JobScreen(api: Api, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
 
     Poll(jobId, 2000) {
         try {
-            val j = api.get("/jobs/$jobId").getJSONObject("job")
+            val j = backend.job(jobId)
             job = j; error = null
             val secs = j.optJSONArray("sections") ?: JSONArray()
             if (!initialised && secs.length() > 0) {
@@ -198,7 +241,7 @@ fun JobScreen(api: Api, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
     val status = j.optString("status")
     val secs = j.optJSONArray("sections") ?: JSONArray()
     val sections = (0 until secs.length()).map { secs.getJSONObject(it) }
-    val working = status in listOf("new", "capturing", "building", "rendering")
+    val working = status in listOf("new", "capturing", "building", "rendering", "waiting", "queued")
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -248,7 +291,7 @@ fun JobScreen(api: Api, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
         if (sections.isNotEmpty()) {
             item { Text("WEB SCROLLS · tap to include / skip", fontSize = 11.sp, color = Color.Gray, letterSpacing = 1.sp) }
             items(sections, key = { it.optString("id") }) { s ->
-                SectionCard(api, jobId, s, selected.contains(s.optString("id"))) { on ->
+                SectionCard(backend, jobId, s, selected.contains(s.optString("id"))) { on ->
                     val id = s.optString("id")
                     if (on) { if (!selected.contains(id)) selected.add(id) } else selected.remove(id)
                 }
@@ -263,10 +306,8 @@ fun JobScreen(api: Api, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
                             starting = true
                             scope.launch {
                                 try {
-                                    val body = JSONObject().put("ids", JSONArray(selected.toList())).put("render", true)
-                                    if (template.isNotBlank()) body.put("template", template.trim())
-                                    api.post("/jobs/$jobId/build", body)
-                                    JobWatchService.watch(ctx, jobId, "building")
+                                    backend.build(jobId, selected.toList(), template)
+                                    JobWatchService.watch(ctx, jobId, "queued", backend.mode)
                                     notify("Building in After Effects…")
                                 } catch (e: Exception) { notify(e.message ?: "Error") }
                                 starting = false
@@ -284,11 +325,15 @@ fun JobScreen(api: Api, prefs: Prefs, jobId: String, notify: (String) -> Unit) {
 }
 
 @Composable
-private fun SectionCard(api: Api, jobId: String, s: JSONObject, checked: Boolean, onToggle: (Boolean) -> Unit) {
+private fun SectionCard(backend: Backend, jobId: String, s: JSONObject, checked: Boolean, onToggle: (Boolean) -> Unit) {
     val ok = s.optString("status") == "ok"
     val id = s.optString("id")
     val thumb by produceState<Bitmap?>(null, jobId, id) {
-        value = if (s.optBoolean("hasShot")) api.image("/jobs/${android.net.Uri.encode(jobId)}/thumb/${android.net.Uri.encode(id)}?w=360") else null
+        if (s.optBoolean("hasShot")) {
+            // Through Google Drive the thumbnails arrive a few seconds after the list, so retry for a while.
+            var tries = 0
+            while (value == null && tries < 12) { value = backend.thumb(jobId, id); if (value == null) delay(4000); tries++ }
+        }
     }
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp),
@@ -322,16 +367,19 @@ private fun SectionCard(api: Api, jobId: String, s: JSONObject, checked: Boolean
 // ---------------------------------------------------------------- SETTINGS
 
 @Composable
-fun SettingsScreen(current: Settings, notify: (String) -> Unit, onSave: (Settings) -> Unit) {
+fun SettingsScreen(current: Settings, drive: DriveSettings, notify: (String) -> Unit, onSave: (Settings) -> Unit, onSaveDrive: (DriveSettings) -> Unit) {
     val scope = rememberCoroutineScope()
     var host by remember { mutableStateOf(current.host) }
     var port by remember { mutableStateOf(current.port.toString()) }
     var token by remember { mutableStateOf(current.token) }
+    var url by remember { mutableStateOf(drive.url) }
+    var key by remember { mutableStateOf(drive.key) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card {
-            Text("Copy these from the AE Remote panel in After Effects (Window › Extensions › AE Remote).", fontSize = 13.sp, color = Color.Gray)
-            OutlinedTextField(host, { host = it.trim() }, label = { Text("Mac address, e.g. 100.101.102.103") }, singleLine = true,
+            Text("1 · Wi-Fi (direct)", fontWeight = FontWeight.SemiBold)
+            Text("Copy these from the AE Remote panel in After Effects (Window › Extensions › AE Remote). Phone and Mac on the same network, or Tailscale.", fontSize = 13.sp, color = Color.Gray)
+            OutlinedTextField(host, { host = it.trim() }, label = { Text("Mac address, e.g. 192.168.1.20") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(port, { port = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
@@ -340,17 +388,23 @@ fun SettingsScreen(current: Settings, notify: (String) -> Unit, onSave: (Setting
                 val s = Settings(host, port.toIntOrNull() ?: 7777, token)
                 onSave(s)
                 scope.launch {
-                    try { Api(s).get("/ping"); notify("✓ Connected to After Effects") } catch (e: Exception) { notify(e.message ?: "Error") }
+                    try { DirectBackend(Api(s)).ping(); notify("✓ Connected to After Effects") } catch (e: Exception) { notify(e.message ?: "Error") }
                 }
-            }, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Save & test") }
+            }, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Save & test Wi-Fi") }
         }
         Card {
-            Text("From anywhere", fontWeight = FontWeight.SemiBold)
-            Text("Install Tailscale on the Mac and this phone (same account) and use the Mac's 100.x address. " +
-                "On the same Wi-Fi the normal 192.168… address also works.", fontSize = 13.sp, color = Color.LightGray)
-        }
-        OutlinedButton(onClick = { host = current.host; port = current.port.toString(); token = current.token }, modifier = Modifier.fillMaxWidth()) {
-            Text("Undo changes")
+            Text("2 · Google Drive (from anywhere)", fontWeight = FontWeight.SemiBold)
+            Text("The web app URL and key from your AE Remote Google Apps Script (see SETUP in the repository). Put the same two in the Mac panel.", fontSize = 13.sp, color = Color.Gray)
+            OutlinedTextField(url, { url = it.trim() }, label = { Text("Web app URL (…/exec)") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(key, { key = it.trim() }, label = { Text("Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Button(onClick = {
+                val d = DriveSettings(url, key)
+                onSaveDrive(d)
+                scope.launch {
+                    try { DriveBackend(d).ping(); notify("✓ Google Drive relay works") } catch (e: Exception) { notify(e.message ?: "Error") }
+                }
+            }, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Save & test Google Drive") }
         }
     }
 }

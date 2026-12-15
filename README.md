@@ -31,6 +31,11 @@ Open **Releases** in this repository (on the phone or the Mac). Each build has:
 3. Untick any you don't want → **Build & render**.
 4. You get a notification when the files are in the export folder.
 
+## Google Drive mode (no Wi-Fi or Tailscale needed)
+Set it up once with **google-drive/SETUP.md**. Then switch the phone's home screen to **Google Drive** and upload.
+The Mac picks the job up from Drive, and you review and build from the phone the same way. PDFs dropped into **My Drive › AE Remote › Inbox** start a job too.
+Each step takes a few seconds longer than over Wi-Fi.
+
 ## Notes
 - The comps are built in the open project and **not saved**, the same as the panel. Save when you're back at the Mac.
 - While rendering, After Effects is busy. Anything that was already in your render queue is paused, then put back.

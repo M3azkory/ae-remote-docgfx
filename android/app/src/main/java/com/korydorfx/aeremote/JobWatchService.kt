@@ -31,12 +31,18 @@ class JobWatchService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var loop: Job? = null
     private val watching = mutableMapOf<String, String>() // job id -> last status
+    private val modes = mutableMapOf<String, String>()    // job id -> wifi / drive
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannels(this)
-        intent?.getStringExtra(EXTRA_JOB_ID)?.let { id -> synchronized(watching) { watching[id] = intent.getStringExtra(EXTRA_STATUS) ?: "" } }
+        intent?.getStringExtra(EXTRA_JOB_ID)?.let { id ->
+            synchronized(watching) {
+                watching[id] = intent.getStringExtra(EXTRA_STATUS) ?: ""
+                modes[id] = intent.getStringExtra(EXTRA_MODE) ?: MODE_WIFI
+            }
+        }
         ServiceCompat.startForeground(
             this, NOTIF_ONGOING, ongoing("Working on your script…"),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
@@ -46,14 +52,15 @@ class JobWatchService : Service() {
     }
 
     private suspend fun watch() {
-        val api = Api(Prefs(this).settings())
+        val prefs = Prefs(this)
         var failures = 0
         while (true) {
             val ids = synchronized(watching) { watching.keys.toList() }
             if (ids.isEmpty()) break
             for (id in ids) {
                 try {
-                    val job = api.get("/jobs/$id").getJSONObject("job")
+                    val mode = synchronized(watching) { modes[id] ?: MODE_WIFI }
+                    val job = prefs.backend(mode).job(id)
                     failures = 0
                     val status = job.optString("status")
                     val name = job.optString("name").substringAfter("_")
@@ -61,24 +68,24 @@ class JobWatchService : Service() {
                     val before = synchronized(watching) { watching[id] }
                     if (status != before) {
                         when (status) {
-                            "review" -> notifyJob(id, "Ready to review: $name", msg)
-                            "done" -> notifyJob(id, "Rendered ✓ $name", msg)
-                            "failed" -> notifyJob(id, "Problem ✗ $name", msg)
+                            "review" -> notifyJob(id, "Ready to review: $name", msg, mode)
+                            "done" -> notifyJob(id, "Rendered ✓ $name", msg, mode)
+                            "failed" -> notifyJob(id, "Problem ✗ $name", msg, mode)
                         }
                     }
-                    if (status in listOf("capturing", "building", "rendering", "new")) {
+                    if (status in listOf("capturing", "building", "rendering", "new", "waiting", "queued")) {
                         synchronized(watching) { watching[id] = status }
                         notify(NOTIF_ONGOING, ongoing("$name — $msg"))
                     } else {
-                        synchronized(watching) { watching.remove(id) }
+                        synchronized(watching) { watching.remove(id); modes.remove(id) }
                     }
                 } catch (e: Exception) {
                     failures++
-                    notify(NOTIF_ONGOING, ongoing("Waiting for the Mac…"))
+                    notify(NOTIF_ONGOING, ongoing("Waiting for the connection…"))
                 }
             }
             if (failures > 60) {
-                notifyJob("lost", "Lost connection to the Mac", "Open AE Remote to check your job.")
+                notifyJob("lost", "Lost connection", "Open AE Remote to check your job.", MODE_WIFI)
                 break
             }
             delay(4000)
@@ -91,9 +98,9 @@ class JobWatchService : Service() {
         try { NotificationManagerCompat.from(this).notify(id, n) } catch (e: SecurityException) { /* notifications off */ }
     }
 
-    private fun openApp(jobId: String?): PendingIntent {
+    private fun openApp(jobId: String?, mode: String = MODE_WIFI): PendingIntent {
         val i = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        if (jobId != null) i.putExtra(EXTRA_JOB_ID, jobId)
+        if (jobId != null) i.putExtra(EXTRA_JOB_ID, jobId).putExtra(EXTRA_MODE, mode)
         return PendingIntent.getActivity(this, jobId.hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
@@ -107,7 +114,7 @@ class JobWatchService : Service() {
         .setContentIntent(openApp(null))
         .build()
 
-    private fun notifyJob(id: String, title: String, text: String) = notify(
+    private fun notifyJob(id: String, title: String, text: String, mode: String) = notify(
         2000 + (id.hashCode() and 0xfff),
         NotificationCompat.Builder(this, CH_DONE)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
@@ -116,7 +123,7 @@ class JobWatchService : Service() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(openApp(if (id == "lost") null else id))
+            .setContentIntent(openApp(if (id == "lost") null else id, mode))
             .build()
     )
 
@@ -125,6 +132,7 @@ class JobWatchService : Service() {
     companion object {
         const val EXTRA_JOB_ID = "jobId"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_MODE = "mode"
         private const val CH_ONGOING = "job_progress"
         private const val CH_DONE = "job_done"
         private const val NOTIF_ONGOING = 1
@@ -135,10 +143,11 @@ class JobWatchService : Service() {
             nm.createNotificationChannel(NotificationChannel(CH_DONE, "Job ready / finished", NotificationManager.IMPORTANCE_HIGH))
         }
 
-        fun watch(ctx: Context, jobId: String, currentStatus: String) {
+        fun watch(ctx: Context, jobId: String, currentStatus: String, mode: String) {
             val i = Intent(ctx, JobWatchService::class.java)
                 .putExtra(EXTRA_JOB_ID, jobId)
                 .putExtra(EXTRA_STATUS, currentStatus)
+                .putExtra(EXTRA_MODE, mode)
             ContextCompat.startForegroundService(ctx, i)
         }
     }
